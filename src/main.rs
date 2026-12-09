@@ -241,32 +241,36 @@ struct Clock {
     out_dir: PathBuf,
     id: String,
     flip: bool,
+    last_text: String,
     last_label: String,
 }
 
 impl Clock {
-    fn draw(&mut self) -> zbus::Result<()> {
-        let w = get_int(&self.proxy, "width").filter(|v| *v > 0).unwrap_or(180);
-        let h = get_int(&self.proxy, "height").filter(|v| *v > 0).unwrap_or(60);
+    fn draw(&mut self, force: bool) -> zbus::Result<()> {
         let defaults = Config::default();
         let text = format_now(&self.cfg.format, &defaults.format);
-        let svg = render_svg(&text, &self.cfg, w, h);
+        if force || text != self.last_text {
+            let w = get_int(&self.proxy, "width").filter(|v| *v > 0).unwrap_or(180);
+            let h = get_int(&self.proxy, "height").filter(|v| *v > 0).unwrap_or(60);
+            let svg = render_svg(&text, &self.cfg, w, h);
 
-        // Alternate between two files so the dock never sees a half-written
-        // one and can't serve a stale cached image for an unchanged path.
-        self.flip = !self.flip;
-        let name = format!("simple-clock-{}-{}.svg", self.id, u8::from(self.flip));
-        let path = self.out_dir.join(&name);
-        let tmp = self.out_dir.join(format!(".{name}.tmp"));
-        if fs::write(&tmp, svg).and_then(|_| fs::rename(&tmp, &path)).is_err() {
-            eprintln!("SimpleClock: could not write {}", path.display());
-            return Ok(());
+            // Alternate between two files so the dock never sees a half-written
+            // one and can't serve a stale cached image for an unchanged path.
+            self.flip = !self.flip;
+            let name = format!("simple-clock-{}-{}.svg", self.id, u8::from(self.flip));
+            let path = self.out_dir.join(&name);
+            let tmp = self.out_dir.join(format!(".{name}.tmp"));
+            if fs::write(&tmp, svg).and_then(|_| fs::rename(&tmp, &path)).is_err() {
+                eprintln!("SimpleClock: could not write {}", path.display());
+                return Ok(());
+            }
+            self.proxy.call_method("SetIcon", &(path.to_string_lossy().as_ref(),))?;
+            self.last_text = text;
         }
-        self.proxy.call_method("SetIcon", &(path.to_string_lossy().as_ref(),))?;
 
         if !self.cfg.label_format.is_empty() {
             let label = format_now(&self.cfg.label_format, &defaults.label_format);
-            if label != self.last_label {
+            if force || label != self.last_label {
                 self.proxy.call_method("SetLabel", &(label.as_str(),))?;
                 self.last_label = label;
             }
@@ -275,11 +279,39 @@ impl Clock {
     }
 }
 
-fn until_next_minute() -> Duration {
+/// Cap sleep so suspend/resume, NTP jumps, or timezone changes are picked up
+/// quickly without doing any D-Bus or SVG work when the formatted text is unchanged.
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Returns true if a strftime format string displays seconds (or subseconds).
+fn has_seconds(fmt: &str) -> bool {
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        for next in chars.by_ref() {
+            match next {
+                '%' => break,
+                '-' | '_' | '0' | '.' | '3' | '6' | '9' | '#' | ':' => continue,
+                'S' | 'T' | 'r' | 'X' | 'c' | 's' | 'f' | '+' => return true,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+fn until_next_tick(cfg: &Config) -> Duration {
     let now = Local::now();
-    let into_minute = Duration::from_secs(now.second() as u64)
-        + Duration::from_nanos(now.nanosecond().min(999_999_999) as u64);
-    Duration::from_secs(60).saturating_sub(into_minute) + Duration::from_millis(50)
+    let nanos = Duration::from_nanos(now.nanosecond().min(999_999_999) as u64);
+    if has_seconds(&cfg.format) || has_seconds(&cfg.label_format) {
+        return Duration::from_secs(1).saturating_sub(nanos) + Duration::from_millis(50);
+    }
+    let into_minute = Duration::from_secs(now.second() as u64) + nanos;
+    let until_minute =
+        Duration::from_secs(60).saturating_sub(into_minute) + Duration::from_millis(50);
+    until_minute.min(MAX_POLL_INTERVAL)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -337,26 +369,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         out_dir,
         id,
         flip: false,
+        last_text: String::new(),
         last_label: String::new(),
     };
-    clock.draw()?;
+    clock.draw(true)?;
 
     loop {
-        match rx.recv_timeout(until_next_minute()) {
+        let force = match rx.recv_timeout(until_next_tick(&clock.cfg)) {
             Ok(Event::Reload) => {
                 clock.cfg = load_config(&clock.conf_path);
+                clock.last_text.clear();
                 clock.last_label.clear();
+                true
             }
             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+        };
         // If the dock died without telling us, don't linger.
         if let Some(pid) = dock_pid {
             if !Path::new(&format!("/proc/{pid}")).exists() {
                 break;
             }
         }
-        if let Err(e) = clock.draw() {
+        if let Err(e) = clock.draw(force) {
             eprintln!("SimpleClock: dock call failed ({e}), exiting");
             break;
         }
@@ -430,5 +465,15 @@ mod tests {
         let cfg = Config { font: Font::parse("A&B 10"), ..Config::default() };
         let svg = render_svg("Tue <7:04> PM", &cfg, 100, 30);
         assert!(svg.contains("A&amp;B") && svg.contains("&lt;7:04&gt;"));
+    }
+
+    #[test]
+    fn detects_second_specifiers() {
+        assert!(!has_seconds("%a %b %-d %-I:%M %p"));
+        assert!(!has_seconds("%%S"));
+        assert!(has_seconds("%H:%M:%S"));
+        assert!(has_seconds("%-I:%M:%-S %p"));
+        assert!(has_seconds("%T"));
+        assert!(has_seconds("%.3f"));
     }
 }
