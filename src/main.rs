@@ -28,6 +28,7 @@ struct Config {
     font: Font,
     /// RGBA, 0..1 each.
     color: [f64; 4],
+    click_command: String,
 }
 
 impl Default for Config {
@@ -37,6 +38,7 @@ impl Default for Config {
             label_format: "%A, %B %-d, %Y".into(),
             font: Font::parse("Inter 10"),
             color: [0.94, 0.94, 0.94, 1.0],
+            click_command: String::new(),
         }
     }
 }
@@ -141,6 +143,7 @@ fn load_config(path: &Path) -> Config {
         match key.trim() {
             "format" if !value.is_empty() => cfg.format = value.into(),
             "label format" => cfg.label_format = value.into(),
+            "click command" => cfg.click_command = value.into(),
             "font" if !value.is_empty() => cfg.font = Font::parse(value),
             "text color" => {
                 let parts: Vec<f64> = value
@@ -216,6 +219,7 @@ fn render_svg(text: &str, cfg: &Config, width: i32, height: i32) -> String {
 }
 
 enum Event {
+    Click,
     Reload,
     Stop,
 }
@@ -241,36 +245,32 @@ struct Clock {
     out_dir: PathBuf,
     id: String,
     flip: bool,
-    last_text: String,
     last_label: String,
 }
 
 impl Clock {
-    fn draw(&mut self, force: bool) -> zbus::Result<()> {
+    fn draw(&mut self) -> zbus::Result<()> {
+        let w = get_int(&self.proxy, "width").filter(|v| *v > 0).unwrap_or(180);
+        let h = get_int(&self.proxy, "height").filter(|v| *v > 0).unwrap_or(60);
         let defaults = Config::default();
         let text = format_now(&self.cfg.format, &defaults.format);
-        if force || text != self.last_text {
-            let w = get_int(&self.proxy, "width").filter(|v| *v > 0).unwrap_or(180);
-            let h = get_int(&self.proxy, "height").filter(|v| *v > 0).unwrap_or(60);
-            let svg = render_svg(&text, &self.cfg, w, h);
+        let svg = render_svg(&text, &self.cfg, w, h);
 
-            // Alternate between two files so the dock never sees a half-written
-            // one and can't serve a stale cached image for an unchanged path.
-            self.flip = !self.flip;
-            let name = format!("simple-clock-{}-{}.svg", self.id, u8::from(self.flip));
-            let path = self.out_dir.join(&name);
-            let tmp = self.out_dir.join(format!(".{name}.tmp"));
-            if fs::write(&tmp, svg).and_then(|_| fs::rename(&tmp, &path)).is_err() {
-                eprintln!("SimpleClock: could not write {}", path.display());
-                return Ok(());
-            }
-            self.proxy.call_method("SetIcon", &(path.to_string_lossy().as_ref(),))?;
-            self.last_text = text;
+        // Alternate between two files so the dock never sees a half-written
+        // one and can't serve a stale cached image for an unchanged path.
+        self.flip = !self.flip;
+        let name = format!("simple-clock-{}-{}.svg", self.id, u8::from(self.flip));
+        let path = self.out_dir.join(&name);
+        let tmp = self.out_dir.join(format!(".{name}.tmp"));
+        if fs::write(&tmp, svg).and_then(|_| fs::rename(&tmp, &path)).is_err() {
+            eprintln!("SimpleClock: could not write {}", path.display());
+            return Ok(());
         }
+        self.proxy.call_method("SetIcon", &(path.to_string_lossy().as_ref(),))?;
 
         if !self.cfg.label_format.is_empty() {
             let label = format_now(&self.cfg.label_format, &defaults.label_format);
-            if force || label != self.last_label {
+            if label != self.last_label {
                 self.proxy.call_method("SetLabel", &(label.as_str(),))?;
                 self.last_label = label;
             }
@@ -279,39 +279,11 @@ impl Clock {
     }
 }
 
-/// Cap sleep so suspend/resume, NTP jumps, or timezone changes are picked up
-/// quickly without doing any D-Bus or SVG work when the formatted text is unchanged.
-const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Returns true if a strftime format string displays seconds (or subseconds).
-fn has_seconds(fmt: &str) -> bool {
-    let mut chars = fmt.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            continue;
-        }
-        for next in chars.by_ref() {
-            match next {
-                '%' => break,
-                '-' | '_' | '0' | '.' | '3' | '6' | '9' | '#' | ':' => continue,
-                'S' | 'T' | 'r' | 'X' | 'c' | 's' | 'f' | '+' => return true,
-                _ => break,
-            }
-        }
-    }
-    false
-}
-
-fn until_next_tick(cfg: &Config) -> Duration {
+fn until_next_minute() -> Duration {
     let now = Local::now();
-    let nanos = Duration::from_nanos(now.nanosecond().min(999_999_999) as u64);
-    if has_seconds(&cfg.format) || has_seconds(&cfg.label_format) {
-        return Duration::from_secs(1).saturating_sub(nanos) + Duration::from_millis(50);
-    }
-    let into_minute = Duration::from_secs(now.second() as u64) + nanos;
-    let until_minute =
-        Duration::from_secs(60).saturating_sub(into_minute) + Duration::from_millis(50);
-    until_minute.min(MAX_POLL_INTERVAL)
+    let into_minute = Duration::from_secs(now.second() as u64)
+        + Duration::from_nanos(now.nanosecond().min(999_999_999) as u64);
+    Duration::from_secs(60).saturating_sub(into_minute) + Duration::from_millis(50)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -351,6 +323,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let header = msg.header();
                 let event = match header.member().map(|m| m.as_str()) {
                     Some("on_stop_module") => Event::Stop,
+                    Some("on_click") => Event::Click,
                     Some("on_reload_module") => Event::Reload,
                     _ => continue,
                 };
@@ -369,29 +342,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         out_dir,
         id,
         flip: false,
-        last_text: String::new(),
         last_label: String::new(),
     };
-    clock.draw(true)?;
+    clock.draw()?;
 
     loop {
-        let force = match rx.recv_timeout(until_next_tick(&clock.cfg)) {
+        match rx.recv_timeout(until_next_minute()) {
+            Ok(Event::Click) => {
+                let cmd = clock.cfg.click_command.trim();
+                if !cmd.is_empty() {
+                    let _ = process::Command::new("sh").args(["-c", cmd]).spawn();
+                }
+                continue;
+            }
             Ok(Event::Reload) => {
                 clock.cfg = load_config(&clock.conf_path);
-                clock.last_text.clear();
                 clock.last_label.clear();
-                true
             }
             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
-        };
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
         // If the dock died without telling us, don't linger.
         if let Some(pid) = dock_pid {
             if !Path::new(&format!("/proc/{pid}")).exists() {
                 break;
             }
         }
-        if let Err(e) = clock.draw(force) {
+        if let Err(e) = clock.draw() {
             eprintln!("SimpleClock: dock call failed ({e}), exiting");
             break;
         }
@@ -403,7 +380,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+
+fn enforce_single_instance(name: &str) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let pid_path = std::path::PathBuf::from(dir).join(format!("{name}.pid"));
+    let my_pid = std::process::id();
+    if let Ok(contents) = std::fs::read_to_string(&pid_path) {
+        if let Ok(old_pid) = contents.trim().parse::<u32>() {
+            if old_pid != 0 && old_pid != my_pid {
+                unsafe {
+                    kill(old_pid as i32, 15);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        }
+    }
+    let _ = std::fs::write(&pid_path, format!("{my_pid}
+"));
+}
+
 fn main() {
+    enforce_single_instance("cairo-simple-clock");
     if let Err(e) = run() {
         eprintln!("SimpleClock: {e}");
         process::exit(1);
@@ -465,15 +465,5 @@ mod tests {
         let cfg = Config { font: Font::parse("A&B 10"), ..Config::default() };
         let svg = render_svg("Tue <7:04> PM", &cfg, 100, 30);
         assert!(svg.contains("A&amp;B") && svg.contains("&lt;7:04&gt;"));
-    }
-
-    #[test]
-    fn detects_second_specifiers() {
-        assert!(!has_seconds("%a %b %-d %-I:%M %p"));
-        assert!(!has_seconds("%%S"));
-        assert!(has_seconds("%H:%M:%S"));
-        assert!(has_seconds("%-I:%M:%-S %p"));
-        assert!(has_seconds("%T"));
-        assert!(has_seconds("%.3f"));
     }
 }
